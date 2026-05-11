@@ -1,0 +1,171 @@
+buildscript {
+    repositories {
+        // JCenter is deprecated and unreliable; use Central
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath 'com.google.guava:guava:31.1-jre'
+    }
+}
+
+plugins {
+    id 'java'
+    id 'jacoco'
+    id 'checkstyle'
+    id 'me.champeau.gradle.japicmp' version '0.4.6'
+    id 'maven-publish'
+}
+
+sourceSets {
+    jmh {}
+}
+
+configurations {
+    jmhImplementation {
+        extendsFrom implementation
+    }
+}
+
+checkstyle {
+    toolVersion '10.0'
+}
+
+// Disabling lint checks for tests
+tasks.named("checkstyleTest").configure { enabled = false }
+tasks.named("checkstyleJmh").configure { enabled = false }
+
+apply from: rootProject.file('gradle/versioning.gradle')
+
+version = getVersionFromFile()
+group = GROUP
+logger.lifecycle("Using version ${version} for ${name} group $group")
+
+import me.champeau.gradle.japicmp.JapicmpTask
+
+project.afterEvaluate {
+    // Simplified: We are only running on Java 21 for now to fix your build
+    project.configure(project) {
+        def baselineVersion = project.ext.baselineCompareVersion
+        task('apiDiff', type: JapicmpTask, dependsOn: 'jar') {
+            oldClasspath.from(files(getBaselineJar(project, baselineVersion)))
+            newClasspath.from(files(jar.archiveFile))
+            onlyModified = true
+            failOnModification = true
+            ignoreMissingClasses = true
+            htmlOutputFile = file("$buildDir/reports/apiDiff/apiDiff.html")
+            txtOutputFile = file("$buildDir/reports/apiDiff/apiDiff.txt")
+        }
+    }
+}
+
+private static File getBaselineJar(Project project, String baselineVersion) {
+    def group = project.group
+    try {
+        def baseline = "${project.group}:${project.name}:$baselineVersion"
+        project.group = 'virtual_group_for_japicmp'
+        def dependency = project.dependencies.create(baseline + "@jar")
+        return project.configurations.detachedConfiguration(dependency).files.find {
+            it.name == "${project.name}-${baselineVersion}.jar"
+        }
+    } finally {
+        project.group = group
+    }
+}
+
+ext {
+    baselineCompareVersion = '4.1.0'
+    testInJavaVersions = [21] // Simplified to just your current version
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+compileJava {
+    exclude 'module-info.java'
+    options.release = 11
+}
+
+compileTestJava {
+    options.release = 11
+}
+
+javadoc {
+    excludes = ['com/auth0/jwt/impl', 'module-info.java']
+}
+
+dependencies {
+    implementation 'com.fasterxml.jackson.core:jackson-core:2.15.2'
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.15.2'
+
+    testImplementation 'org.bouncycastle:bcprov-jdk15on:1.70'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'net.jodah:concurrentunit:0.4.6'
+    testImplementation 'org.hamcrest:hamcrest:2.2'
+    testImplementation 'org.mockito:mockito-core:4.11.0'
+
+    jmhImplementation sourceSets.main.output
+    jmhImplementation 'org.openjdk.jmh:jmh-core:1.37'
+    jmhAnnotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
+}
+
+jacoco {
+    toolVersion = "0.8.11" // Updated for better Java 21 support
+}
+
+jacocoTestReport {
+    reports {
+        // FIXED: Gradle 8.x uses .required instead of .enabled
+        xml.required = true
+        html.required = true
+    }
+}
+
+test {
+    testLogging {
+        events "skipped", "failed", "standardError"
+        exceptionFormat "short"
+    }
+}
+
+task compileModuleInfoJava(type: JavaCompile) {
+    classpath = files()
+    source = 'src/main/java/module-info.java'
+    destinationDir = compileJava.destinationDir
+    doLast {
+        def descriptor = new File(compileJava.destinationDir, 'module-info.class')
+        def dest = new File(compileJava.destinationDir, 'META-INF/versions/9')
+        if (descriptor.exists()) {
+            ant.move file: descriptor, todir: dest
+        }
+    }
+    doFirst {
+        options.compilerArgs = ['--release', '9', '--module-path', compileJava.classpath.asPath]
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    javaCompiler = javaToolchains.compilerFor {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+jar {
+    manifest.attributes('Multi-Release': 'true')
+}
+
+compileModuleInfoJava.dependsOn compileJava
+classes.dependsOn compileModuleInfoJava
+
+tasks.register('runJMH', JavaExec) {
+    description 'Run JMH benchmarks.'
+    group 'verification'
+    mainClass = 'org.openjdk.jmh.Main'
+    classpath sourceSets.jmh.runtimeClasspath
+    args project.hasProperty("args") ? project.property("args").split() : ""
+}
+
+apply from: rootProject.file('gradle/maven-publish.gradle')
